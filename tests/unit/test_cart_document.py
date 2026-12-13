@@ -222,14 +222,18 @@ class TestCartResource:
     @pytest.mark.asyncio
     async def test_action_tools_are_registered(self):
         """Every tool a document action names is one of the server's own tools."""
+        from fastmcp import Client
+
         from texas_grocery_mcp.server import mcp
 
-        tools = await mcp.get_tools()
+        with patch("texas_grocery_mcp.server.get_settings", _no_lifespan_settings):
+            async with Client(mcp) as client:
+                tools = {t.name for t in await client.list_tools()}
         doc = cart_document(
             _cart(_item("1", "2", "Milk", 1, 4.31), _item("3", "4", "Eggs", 2, 3.0))
         )
         names = {a["tool"] for row in doc["blocks"][0]["rows"] for a in row["actions"]}
-        assert names <= set(tools)
+        assert names <= tools
 
 
 class TestCartSetQuantity:
