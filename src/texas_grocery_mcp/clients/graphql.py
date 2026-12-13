@@ -118,6 +118,21 @@ MOBILE_OPS: dict[str, tuple[str, str]] = {
 }
 # Shopping context used for mobile/bearer pricing + availability.
 MOBILE_SHOPPING_CONTEXT = "CURBSIDE_PICKUP"
+# Backoff (seconds) between retries when the mobile edge answers
+# PersistedQueryNotFound for a known-good hash. HEB's Apollo persisted-query
+# cache is per instance behind a load balancer, so a cold instance can miss a
+# hash that the next instance knows. One retry per entry (3 attempts in all).
+BEARER_PQNF_RETRY_DELAYS: tuple[float, ...] = (0.3, 1.0)
+
+
+def _is_persisted_query_not_found(errors: Any) -> bool:
+    """True if a GraphQL ``errors`` list reports an unknown persisted-query hash."""
+    if not isinstance(errors, list):
+        return False
+    return any(
+        "PersistedQueryNotFound" in str(e) or "PERSISTED_QUERY_NOT_FOUND" in str(e)
+        for e in errors
+    )
 
 
 class HashStore:
@@ -1195,7 +1210,14 @@ class HEBGraphQLClient:
 
         # Durable OAuth bearer path (mobile API, no Incapsula) when tokens are present.
         if self._bearer_available():
-            return await self._search_products_bearer(query, store_id, limit)
+            try:
+                return await self._search_products_bearer(query, store_id, limit)
+            except PersistedQueryNotFoundError as e:
+                logger.warning(
+                    "bearer search hit PersistedQueryNotFound; falling back to web path",
+                    query=query,
+                    error=str(e),
+                )
 
         # Try authenticated search first
         auth_client = await self._get_authenticated_client()
@@ -1464,10 +1486,18 @@ class HEBGraphQLClient:
 
         # Durable OAuth bearer path (mobile API, no Incapsula) when tokens present.
         if self._bearer_available():
-            details = await self._product_details_bearer(product_id, store_id)
-            if details:
-                self._product_details_cache.set(cache_key, details)
-            return details
+            try:
+                details = await self._product_details_bearer(product_id, store_id)
+            except PersistedQueryNotFoundError as e:
+                logger.warning(
+                    "bearer product details hit PersistedQueryNotFound; falling back to web path",
+                    product_id=product_id,
+                    error=str(e),
+                )
+            else:
+                if details:
+                    self._product_details_cache.set(cache_key, details)
+                return details
 
         # Pre-fetch build ID before getting auth client
         # (prevents client lifecycle issues since _get_build_id may create a client)
@@ -2077,21 +2107,33 @@ class HEBGraphQLClient:
         Returns:
             Cart response data or error dict if not authenticated
         """
+        bearer_error: PersistedQueryNotFoundError | None = None
         if self._bearer_available():
-            return await self._execute_bearer_query(
-                "cartItemV2",
-                {
-                    "includeTax": False,
-                    "isAuthenticated": True,
-                    "parentOrderId": None,
-                    "productId": product_id,
-                    "quantity": quantity,
-                    "skuId": sku_id,
-                },
-            )
+            try:
+                return await self._execute_bearer_query(
+                    "cartItemV2",
+                    {
+                        "includeTax": False,
+                        "isAuthenticated": True,
+                        "parentOrderId": None,
+                        "productId": product_id,
+                        "quantity": quantity,
+                        "skuId": sku_id,
+                    },
+                )
+            except PersistedQueryNotFoundError as e:
+                # Safe to resend on the web path: the server rejected the hash
+                # before it ran the mutation.
+                logger.warning(
+                    "bearer cart update hit PersistedQueryNotFound; falling back to web path",
+                    error=str(e),
+                )
+                bearer_error = e
 
         auth_client = await self._get_authenticated_client()
         if not auth_client:
+            if bearer_error is not None:
+                raise bearer_error
             return {"error": True, "code": "NOT_AUTHENTICATED", "message": "Login required"}
 
         return await self._execute_persisted_query_with_client(
@@ -2142,29 +2184,53 @@ class HEBGraphQLClient:
             "variables": variables,
             "extensions": {"persistedQuery": {"version": 1, "sha256Hash": mobile_hash}},
         }
+        headers = {
+            "authorization": f"Bearer {token}",
+            "content-type": "application/json",
+            "user-agent": MOBILE_USER_AGENT,
+        }
         client = await self._get_bearer_client()
+        # One breaker check per call: retries below are part of the same call.
         self.circuit_breaker.check()
-        try:
-            resp = await client.post(
-                MOBILE_GRAPHQL_ENDPOINT,
-                json=payload,
-                headers={
-                    "authorization": f"Bearer {token}",
-                    "content-type": "application/json",
-                    "user-agent": MOBILE_USER_AGENT,
-                },
-            )
-            resp.raise_for_status()
-            data: Any = resp.json()
-            if isinstance(data, dict) and data.get("errors"):
-                raise GraphQLError(data["errors"])
-            self.circuit_breaker.record_success()
-            payload_data = data.get("data") if isinstance(data, dict) else None
-            return cast(dict[str, Any], payload_data) if isinstance(payload_data, dict) else {}
-        except (httpx.HTTPError, GraphQLError) as e:
-            self.circuit_breaker.record_failure()
-            logger.error("bearer query failed", operation=mobile_op, error=str(e))
-            raise
+        delays = BEARER_PQNF_RETRY_DELAYS
+        for attempt in range(len(delays) + 1):
+            try:
+                resp = await client.post(MOBILE_GRAPHQL_ENDPOINT, json=payload, headers=headers)
+                resp.raise_for_status()
+                data: Any = resp.json()
+                errors = data.get("errors") if isinstance(data, dict) else None
+                if errors and _is_persisted_query_not_found(errors):
+                    if attempt < len(delays):
+                        logger.warning(
+                            "bearer persisted query not found; retrying",
+                            operation=mobile_op,
+                            attempt=attempt + 1,
+                            delay=delays[attempt],
+                        )
+                        await asyncio.sleep(delays[attempt])
+                        continue
+                    self.circuit_breaker.record_failure()
+                    logger.error(
+                        "bearer persisted query not found after retries",
+                        operation=mobile_op,
+                        attempts=attempt + 1,
+                    )
+                    raise PersistedQueryNotFoundError(
+                        f"Mobile persisted query hash for '{mobile_op}' was not found "
+                        f"after {attempt + 1} attempts"
+                    )
+                if errors:
+                    raise GraphQLError(errors)
+                self.circuit_breaker.record_success()
+                payload_data = data.get("data") if isinstance(data, dict) else None
+                if isinstance(payload_data, dict):
+                    return cast(dict[str, Any], payload_data)
+                return {}
+            except (httpx.HTTPError, GraphQLError) as e:
+                self.circuit_breaker.record_failure()
+                logger.error("bearer query failed", operation=mobile_op, error=str(e))
+                raise
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def _map_mobile_product(self, item: dict[str, Any]) -> Product:
         """Map a mobile (bearer) product to our Product model (mirrors the SDK's
@@ -2576,18 +2642,29 @@ class HEBGraphQLClient:
         """Get current cart contents.
 
         Prefers the durable OAuth bearer/mobile path (no Incapsula) when tokens are
-        present; falls back to the cookie/web path otherwise.
+        present; falls back to the cookie/web path otherwise, or when the bearer path
+        still gets PersistedQueryNotFound after its retries.
 
         Returns:
             Cart data (raw GraphQL ``data``, with a ``cartV2`` key) or error dict.
         """
+        bearer_error: PersistedQueryNotFoundError | None = None
         if self._bearer_available():
-            return await self._execute_bearer_query(
-                "cartEstimated", {"includeTax": False, "isAuthenticated": True}
-            )
+            try:
+                return await self._execute_bearer_query(
+                    "cartEstimated", {"includeTax": False, "isAuthenticated": True}
+                )
+            except PersistedQueryNotFoundError as e:
+                logger.warning(
+                    "bearer cart read hit PersistedQueryNotFound; falling back to web path",
+                    error=str(e),
+                )
+                bearer_error = e
 
         auth_client = await self._get_authenticated_client()
         if not auth_client:
+            if bearer_error is not None:
+                raise bearer_error
             return {"error": True, "code": "NOT_AUTHENTICATED", "message": "Login required"}
 
         return await self._execute_persisted_query_with_client(
