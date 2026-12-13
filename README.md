@@ -198,6 +198,7 @@ Agent uses: session_save_credentials(email="you@email.com", password="...")
 | `cart_add` | Add item (requires confirmation) |
 | `cart_add_many` | Bulk add multiple items |
 | `cart_remove` | Remove item |
+| `cart_set_quantity` | Set an item's quantity to an exact number (0 removes) |
 
 ### 🎟️ Coupon Tools
 | Tool | Description |
@@ -214,6 +215,19 @@ Agent uses: session_save_credentials(email="you@email.com", password="...")
 | `session_refresh` | Refresh/login session |
 | `session_save_credentials` | Save credentials for auto-login |
 | `session_clear` | Logout |
+
+## 📄 Resources
+
+| URI | MIME type | Contents |
+|-----|-----------|----------|
+| `heb://cart` | `application/vnd.boerne.document+json` | The cart as a view document |
+
+The document has a `summary` (for example `9 items · $33.50`), a `tone`
+(`ok`, `muted`, `warn` or `error`) and `blocks`. A full cart is one `table` block
+(Item, Qty, Price, where Price is the line total). Each row has actions that
+name this server's own tools: Remove (`cart_remove`), +1 and −1
+(`cart_set_quantity`; −1 on a single item is `cart_remove`). H-E-B's cart
+mutation sets an absolute quantity, so +1 and −1 send the new quantity.
 
 ---
 

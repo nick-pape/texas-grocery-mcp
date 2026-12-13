@@ -10,12 +10,15 @@ from fastmcp import FastMCP
 from texas_grocery_mcp.observability.health import health_live, health_ready
 from texas_grocery_mcp.observability.logging import configure_logging
 from texas_grocery_mcp.tools.cart import (
+    CART_DOCUMENT_MIME_TYPE,
     cart_add,
     cart_add_many,
     cart_add_with_retry,
     cart_check_auth,
     cart_get,
     cart_remove,
+    cart_resource,
+    cart_set_quantity,
 )
 from texas_grocery_mcp.tools.coupon import (
     coupon_categories,
@@ -285,6 +288,15 @@ mcp.tool(annotations={"destructiveHint": True})(cart_add)
 mcp.tool(annotations={"destructiveHint": True})(cart_add_many)
 mcp.tool(annotations={"destructiveHint": True})(cart_add_with_retry)
 mcp.tool(annotations={"destructiveHint": True})(cart_remove)
+mcp.tool(annotations={"destructiveHint": True})(cart_set_quantity)
+
+# Register resources: the cart as a view document (actions call the cart tools above)
+mcp.resource(
+    "heb://cart",
+    name="cart",
+    description="The H-E-B cart as a view document with Remove / +1 / −1 actions",
+    mime_type=CART_DOCUMENT_MIME_TYPE,
+)(cart_resource)
 
 # Register session tools
 mcp.tool(annotations={"readOnlyHint": True})(session_status)

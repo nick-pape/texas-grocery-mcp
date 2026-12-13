@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `heb://cart` resource (`application/vnd.boerne.document+json`): the cart as a
+  view document with Remove / +1 / −1 row actions.
+- `cart_set_quantity` tool: set a cart item's quantity to an exact number (H-E-B's
+  `cartItemV2` mutation sets, not adds).
 - `scripts/capture_session.py` — capture a live, human-authenticated HEB session
   (cookies + localStorage, incl. the `reese84` anti-bot token) from a real Chrome
   started with `--remote-debugging-port`, into Playwright `storageState` JSON. This

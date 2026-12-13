@@ -1,5 +1,6 @@
 """Cart-related MCP tools with human-in-the-loop confirmation."""
 
+import json
 from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import Field
@@ -406,6 +407,85 @@ async def cart_remove(
 
 
 @ensure_session
+async def cart_set_quantity(
+    product_id: Annotated[
+        str,
+        Field(description="HEB product ID (short numeric ID)", min_length=1),
+    ],
+    sku_id: Annotated[
+        str | None,
+        Field(description="SKU ID (longer numeric ID). If not provided, uses product_id."),
+    ] = None,
+    quantity: Annotated[
+        int,
+        Field(description="New quantity in the cart (0 removes the item)", ge=0, le=99),
+    ] = 1,
+    confirm: Annotated[
+        bool, Field(description="Set to true to confirm the action")
+    ] = False,
+) -> dict[str, Any]:
+    """Set the quantity of a cart item to an exact number.
+
+    H-E-B's cart mutation sets the quantity (it does not add to it), so this
+    is how to change the quantity of an item that is already in the cart.
+
+    Without confirm=true, returns a preview of the action.
+    With confirm=true, executes the action.
+    """
+    product_id = product_id.strip()
+    if not product_id:
+        return {
+            "error": True,
+            "code": "INVALID_PRODUCT_ID",
+            "message": "Product ID cannot be empty or whitespace.",
+        }
+
+    effective_sku_id = (sku_id.strip() if sku_id else None) or product_id
+
+    if not is_authenticated():
+        return {
+            "auth_required": True,
+            "message": "Login required for cart operations",
+            "instructions": get_auth_instructions(),
+        }
+
+    if not confirm:
+        return {
+            "preview": True,
+            "action": "set_cart_quantity",
+            "product_id": product_id,
+            "sku_id": effective_sku_id,
+            "quantity": quantity,
+            "message": "Set confirm=true to set this item's quantity",
+        }
+
+    client = _get_client()
+    try:
+        result = await client.add_to_cart(
+            product_id=product_id,
+            sku_id=effective_sku_id,
+            quantity=quantity,
+        )
+        if result.get("error"):
+            return result
+
+        return {
+            "success": True,
+            "action": "set_cart_quantity",
+            "product_id": product_id,
+            "sku_id": effective_sku_id,
+            "quantity": quantity,
+            "message": f"Set quantity of product {product_id} to {quantity}",
+        }
+    except Exception as e:
+        return {
+            "error": True,
+            "code": "CART_SET_QUANTITY_FAILED",
+            "message": f"Failed to set cart quantity: {e!s}",
+        }
+
+
+@ensure_session
 async def cart_get() -> dict[str, Any]:
     """Get current cart contents.
 
@@ -471,6 +551,107 @@ async def cart_get() -> dict[str, Any]:
             "code": "CART_GET_FAILED",
             "message": f"Failed to get cart: {e!s}",
         }
+
+
+CART_DOCUMENT_MIME_TYPE = "application/vnd.boerne.document+json"
+_MAX_QUANTITY = 99
+
+
+def _money(amount: float) -> str:
+    return f"${amount:.2f}"
+
+
+def _qty(quantity: float) -> str:
+    return str(int(quantity)) if float(quantity).is_integer() else str(quantity)
+
+
+def _cart_row(item: dict[str, Any]) -> dict[str, Any]:
+    """One table row with Remove / +1 / −1 actions.
+
+    H-E-B's cartItemV2 mutation sets an absolute quantity (cart_remove sends
+    quantity 0), so +1 and −1 send the new quantity to cart_set_quantity.
+    """
+    product_id = item.get("product_id")
+    sku_id = item.get("sku_id")
+    name = item.get("name") or str(product_id)
+    quantity = item.get("quantity") or 0
+    ids = {"product_id": product_id, "sku_id": sku_id}
+
+    remove = {
+        "id": "remove",
+        "label": "Remove",
+        "style": "danger",
+        "confirm": f"Remove {name}?",
+        "tool": "cart_remove",
+        "args": {**ids, "confirm": True},
+    }
+    actions: list[dict[str, Any]] = [remove]
+
+    if isinstance(quantity, int) and quantity < _MAX_QUANTITY:
+        actions.append({
+            "id": "more",
+            "label": "+1",
+            "tool": "cart_set_quantity",
+            "args": {**ids, "quantity": quantity + 1, "confirm": True},
+        })
+    if isinstance(quantity, int) and quantity > 1:
+        actions.append({
+            "id": "less",
+            "label": "−1",
+            "tool": "cart_set_quantity",
+            "args": {**ids, "quantity": quantity - 1, "confirm": True},
+        })
+    elif quantity == 1:
+        actions.append({
+            "id": "less",
+            "label": "−1",
+            "confirm": f"Remove {name}?",
+            "tool": "cart_remove",
+            "args": {**ids, "confirm": True},
+        })
+
+    return {
+        "id": f"{product_id}:{sku_id or ''}",
+        "cells": [name, _qty(quantity), _money(item.get("total") or 0.0)],
+        "actions": actions,
+    }
+
+
+def cart_document(cart: dict[str, Any]) -> dict[str, Any]:
+    """Build the heb://cart view document from a cart_get() result."""
+    if cart.get("auth_required"):
+        return {
+            "summary": "H-E-B needs a login",
+            "tone": "warn",
+            "blocks": [{"type": "text", "markdown": cart.get("message") or "Login required"}],
+        }
+    if cart.get("error"):
+        return {
+            "summary": cart.get("message") or cart.get("code") or "Could not get the cart",
+            "tone": "error",
+            "blocks": [],
+        }
+
+    items = cart.get("items") or []
+    if not items:
+        return {"summary": "The cart is empty", "tone": "muted", "blocks": []}
+
+    count = cart.get("item_count", len(items))
+    noun = "item" if count == 1 else "items"
+    return {
+        "summary": f"{count} {noun} · {_money(cart.get('subtotal') or 0.0)}",
+        "tone": "ok",
+        "blocks": [{
+            "type": "table",
+            "columns": ["Item", "Qty", "Price"],
+            "rows": [_cart_row(item) for item in items],
+        }],
+    }
+
+
+async def cart_resource() -> str:
+    """The H-E-B cart as a view document (heb://cart)."""
+    return json.dumps(cart_document(await cart_get()), ensure_ascii=False)
 
 
 @ensure_session
